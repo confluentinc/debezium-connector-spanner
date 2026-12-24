@@ -34,6 +34,8 @@ public class RebalancingEventListener {
 
     private static final Logger LOGGER = getLogger(RebalancingEventListener.class);
 
+    private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
+
     private final String consumerGroup;
     private final String topic;
     private final Duration pollDuration;
@@ -106,6 +108,7 @@ public class RebalancingEventListener {
             }
         });
 
+        final Consumer<?, ?> listenerConsumer = this.consumer;
         thread = new Thread(() -> {
             try {
                 long commitOffsetStart = System.currentTimeMillis();
@@ -134,22 +137,11 @@ public class RebalancingEventListener {
 
             }
             finally {
+                // Clear the interrupt from shutdown(), otherwise close() fails before leaving the group.
+                Thread.interrupted();
+                closeConsumer(listenerConsumer);
                 LOGGER.info("Task {} - lost connectivity to rebalance topic", task.getTaskUid());
                 errorHandler.accept(new SpannerConnectorException("Error during poll from the Rebalance Topic"));
-                try {
-                    LOGGER.info("Task {} - unsubscribing rebalance handling consumer", task.getTaskUid());
-                    consumer.unsubscribe();
-                    LOGGER.info("Task {} - closing rebalance handling consumer", task.getTaskUid());
-                    consumer.close();
-                    LOGGER.info("Task {} - finished closing rebalance handling consumer", task.getTaskUid());
-
-                    return;
-                }
-                catch (org.apache.kafka.common.errors.InterruptException e) {
-                    LOGGER.error("Task Uid {} caught exception when interrupting RebalancingEventListener", task.getTaskUid(), e);
-                    Thread.currentThread().interrupt();
-                    return;
-                }
             }
         }, "SpannerConnector-RebalancingEventListener");
 
@@ -164,33 +156,44 @@ public class RebalancingEventListener {
         return partitions.stream().anyMatch(x -> x.partition() == 0);
     }
 
+    // close() also leaves the group, so no unsubscribe() first.
+    @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
+    private void closeConsumer(Consumer<?, ?> consumerToClose) {
+        try {
+            LOGGER.info("Task {} - closing rebalance handling consumer", task.getTaskUid());
+            consumerToClose.close(CONSUMER_CLOSE_TIMEOUT);
+            LOGGER.info("Task {} - finished closing rebalance handling consumer", task.getTaskUid());
+        }
+        catch (Exception e) {
+            LOGGER.warn("Task {} - exception while closing rebalance handling consumer", task.getTaskUid(), e);
+        }
+    }
+
     public void shutdown() {
         LOGGER.info("Task {} - shutting down rebalancing event listener", task.getTaskUid());
         this.resettableDelayedAction.clear();
 
-        if (this.thread == null) {
+        final Thread listenerThread = this.thread;
+        if (listenerThread == null) {
             return;
         }
 
+        // Interrupt once. Interrupting again could land in the listener's close().
+        listenerThread.interrupt();
         try {
+            listenerThread.join(pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5).toMillis());
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
 
-            this.thread.interrupt();
-
-            while (!this.thread.getState().equals(Thread.State.TERMINATED)) {
-                LOGGER.info("Task {} - shutting down rebalancing event listener with state {}", task.getTaskUid(), this.thread.getState());
-                this.thread.interrupt();
-            }
+        if (listenerThread.isAlive()) {
+            LOGGER.warn("Task {} - rebalancing event listener did not stop in time", task.getTaskUid());
+        }
+        else {
             LOGGER.info("Task {} - finished shutting down rebalancing event listener", task.getTaskUid());
-            this.thread = null;
         }
-        catch (Exception e) {
-            LOGGER.info("Task {} - caught exception when shutting down rebalancing event listener", task.getTaskUid(), e);
-            throw e;
-        }
-        finally {
-            LOGGER.info("Task {} - finished shutting down rebalancing event listener", task.getTaskUid());
-
-        }
+        this.thread = null;
     }
 
 }
