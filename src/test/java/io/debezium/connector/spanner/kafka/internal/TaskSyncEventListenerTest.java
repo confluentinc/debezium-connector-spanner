@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.AfterEach;
@@ -73,6 +74,30 @@ class TaskSyncEventListenerTest {
         assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(Thread.interrupted()).isTrue();
+    }
+
+    @Test
+    void shutdownStopsTheListenerEvenIfTheInterruptIsSwallowed() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 0L);
+        // Like TaskSyncPublisher used to: a call on the listener thread eats the interrupt.
+        when(fake.consumer.poll(any(Duration.class))).thenAnswer(invocation -> {
+            fake.polled.countDown();
+            try {
+                Thread.sleep(5);
+            }
+            catch (InterruptedException ignored) {
+            }
+            return ConsumerRecords.empty();
+        });
+        TaskSyncEventListener listener = newListener(fake);
+        listener.start();
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        listener.shutdown();
+
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(fake.cleanCloses).hasValue(1);
     }
 
     @Test

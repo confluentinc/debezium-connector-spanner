@@ -47,6 +47,8 @@ public class TaskSyncEventListener {
     private final Duration pollInterval = Duration.ofMillis(300000);
 
     private volatile Thread thread;
+    // Stops the poll loop even if a handler swallows the interrupt.
+    private volatile boolean stopping;
 
     public TaskSyncEventListener(
                                  String consumerGroup,
@@ -138,7 +140,7 @@ public class TaskSyncEventListener {
                         long commitOffsetStart = System.currentTimeMillis();
                         LOGGER.info("Task {}, beginning to poll the sync topic", consumerGroup);
                         Stopwatch sw = Stopwatch.accumulating().start();
-                        while (!Thread.currentThread().isInterrupted()) {
+                        while (!stopping && !Thread.currentThread().isInterrupted()) {
                             try {
                                 final Duration totalDuration = sw.stop().durations().statistics().getTotal();
                                 if (totalDuration.toMillis() >= pollInterval.toMillis()) {
@@ -289,6 +291,7 @@ public class TaskSyncEventListener {
             // The scaler's error handler calls this from the listener thread; waiting on itself would hang.
             return;
         }
+        stopping = true;
         // Interrupt once. Interrupting again could land in the listener's close().
         listenerThread.interrupt();
         // The caller may already be interrupted, and a plain join() would return at once.
