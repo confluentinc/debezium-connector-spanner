@@ -97,6 +97,7 @@ public class TaskSyncPublisher {
             errorHandler.accept(new SpannerConnectorException("Error during publishing to the Sync Topic", e));
         }
         catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

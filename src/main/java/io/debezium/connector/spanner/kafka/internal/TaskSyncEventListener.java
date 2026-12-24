@@ -19,6 +19,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.protobuf.InvalidProtocolBufferException;
 
 import io.debezium.DebeziumException;
@@ -28,13 +29,13 @@ import io.debezium.connector.spanner.kafka.event.proto.SyncEventProtos;
 import io.debezium.connector.spanner.kafka.internal.model.SyncEventMetadata;
 import io.debezium.connector.spanner.kafka.internal.model.TaskSyncEvent;
 import io.debezium.connector.spanner.kafka.internal.proto.SyncEventFromProtoMapper;
-import io.debezium.util.Clock;
-import io.debezium.util.Metronome;
 import io.debezium.util.Stopwatch;
 
 /** Consumes messages from the Sync Topic */
 public class TaskSyncEventListener {
     private static final Logger LOGGER = getLogger(TaskSyncEventListener.class);
+    // Keeps shutdown() short. If the broker is too slow to take the close, the member drops out after session.timeout.ms instead.
+    private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
     private final String consumerGroup;
     private final String topic;
     private final boolean seekBackToPreviousEpoch;
@@ -45,9 +46,12 @@ public class TaskSyncEventListener {
     private final List<BlockingBiConsumer<TaskSyncEvent, SyncEventMetadata>> eventConsumers = new ArrayList<>();
     private final java.util.function.Consumer<RuntimeException> errorHandler;
     private final Duration pollInterval = Duration.ofMillis(300000);
-    private final Clock clock;
 
     private volatile Thread thread;
+    // Stops the poll loop even if a handler swallows the interrupt.
+    private volatile boolean stopping;
+    private final Object stopLock = new Object();
+    private boolean closing; // guarded by stopLock
 
     public TaskSyncEventListener(
                                  String consumerGroup,
@@ -64,7 +68,6 @@ public class TaskSyncEventListener {
         this.commitOffsetsInterval = consumerFactory.getConfig().syncCommitOffsetsInterval();
         this.consumerFactory = consumerFactory;
         this.errorHandler = errorHandler;
-        this.clock = Clock.system();
     }
 
     public void subscribe(BlockingBiConsumer<TaskSyncEvent, SyncEventMetadata> eventConsumer) {
@@ -82,10 +85,17 @@ public class TaskSyncEventListener {
         List<TopicPartition> assignment = List.of(topicPartition);
 
         Consumer<String, byte[]> consumer = consumerFactory.createConsumer(consumerGroup);
-        consumer.assign(assignment);
-
-        Long endOffset = consumer.endOffsets(assignment).get(topicPartition);
-        Long beginOffset = consumer.beginningOffsets(assignment).get(topicPartition);
+        final long endOffset;
+        final long beginOffset;
+        try {
+            consumer.assign(assignment);
+            endOffset = consumer.endOffsets(assignment).get(topicPartition);
+            beginOffset = consumer.beginningOffsets(assignment).get(topicPartition);
+        }
+        catch (RuntimeException e) {
+            closeConsumer(consumer);
+            throw e;
+        }
 
         long startOffset = Math.max(endOffset - 1, beginOffset);
 
@@ -112,6 +122,7 @@ public class TaskSyncEventListener {
                 }
                 catch (Exception e) {
                     LOGGER.info("Task {}, Error during seek back the Sync Topic {}", consumerGroup);
+                    closeConsumer(consumer);
                     errorHandler.accept(
                             new SpannerConnectorException("Error during seek back the Sync Topic", e));
                     return;
@@ -119,19 +130,25 @@ public class TaskSyncEventListener {
             }
 
         }
+        catch (InterruptedException e) {
+            closeConsumer(consumer);
+            throw e;
+        }
         catch (Exception ex) {
             LOGGER.info("Shutdown consumer {} for ex {}", consumerGroup, ex);
-            shutdownConsumer(consumer);
+            closeConsumer(consumer);
             errorHandler.accept(new RuntimeException(ex));
+            return;
         }
 
         thread = new Thread(
                 () -> {
+                    RuntimeException failure = null;
                     try {
                         long commitOffsetStart = System.currentTimeMillis();
                         LOGGER.info("Task {}, beginning to poll the sync topic", consumerGroup);
                         Stopwatch sw = Stopwatch.accumulating().start();
-                        while (!Thread.currentThread().isInterrupted()) {
+                        while (!stopping && !Thread.currentThread().isInterrupted()) {
                             try {
                                 final Duration totalDuration = sw.stop().durations().statistics().getTotal();
                                 if (totalDuration.toMillis() >= pollInterval.toMillis()) {
@@ -157,20 +174,19 @@ public class TaskSyncEventListener {
                                 return;
                             }
                             catch (Exception e) {
-                                errorHandler.accept(
-                                        new SpannerConnectorException("Error during poll from the Sync Topic", e));
+                                failure = new SpannerConnectorException("Error during poll from the Sync Topic", e);
                                 return;
                             }
                         }
                     }
                     finally {
-                        shutdownConsumer(consumer);
+                        shutdownConsumer(consumer, failure);
                     }
                 },
                 "SpannerConnector-TaskSyncEventListener");
         thread.setUncaughtExceptionHandler((t, ex) -> {
             LOGGER.error("Error in SpannerConnector-TaskSyncEventListener, task {}, ex {}", consumerGroup, ex.getStackTrace());
-            errorHandler.accept(new RuntimeException(ex));
+            reportError(new RuntimeException(ex));
         });
 
         thread.start();
@@ -245,16 +261,38 @@ public class TaskSyncEventListener {
                 SyncEventProtos.SyncEvent.parseFrom(record.value()));
     }
 
-    private void shutdownConsumer(Consumer<String, byte[]> consumer) {
-        try {
-            LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
-            errorHandler.accept(new SpannerConnectorException("Lost connectivity to the sync topic"));
-            LOGGER.info("TaskSyncEventListener, Shutting down consumer {}", consumerGroup);
-            consumer.unsubscribe();
-            consumer.close();
+    private void shutdownConsumer(Consumer<String, byte[]> consumer, RuntimeException failure) {
+        // Close before reporting: the report can make the task call shutdown(), and the scaler's handler throws.
+        closeConsumer(consumer);
+        LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
+        reportError(failure != null ? failure : new SpannerConnectorException("Lost connectivity to the sync topic"));
+    }
+
+    // After shutdown() this is a normal stop, not a failure. The scaler's handler would also hit the next monitor.
+    private void reportError(RuntimeException e) {
+        if (!stopping) {
+            errorHandler.accept(e);
         }
-        catch (org.apache.kafka.common.errors.InterruptException e) {
-            if (!Thread.currentThread().isInterrupted()) {
+    }
+
+    @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
+    private void closeConsumer(Consumer<String, byte[]> consumer) {
+        // With the interrupt flag set, close() fails early. Clear it and put it back afterwards;
+        // once closing is set, shutdown() won't send another.
+        final boolean interrupted;
+        synchronized (stopLock) {
+            closing = true;
+            interrupted = Thread.interrupted();
+        }
+        try {
+            LOGGER.info("TaskSyncEventListener, Shutting down consumer {}", consumerGroup);
+            consumer.close(CONSUMER_CLOSE_TIMEOUT);
+        }
+        catch (Exception e) {
+            LOGGER.warn("TaskSyncEventListener, exception while closing consumer {}", consumerGroup, e);
+        }
+        finally {
+            if (interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
@@ -264,24 +302,25 @@ public class TaskSyncEventListener {
         LOGGER.info(
                 "Stopping TaskSyncEventListener for Task Uid {}",
                 consumerGroup);
-        if (thread == null) {
+        final Thread listenerThread = thread;
+        if (listenerThread == null) {
             return;
         }
-        thread.interrupt();
-        final Metronome metronome = Metronome.sleeper(Duration.ofMillis(100), clock);
-        while (!thread.getState().equals(Thread.State.TERMINATED)) {
-            try {
-                // Sleep for sleepInterval.
-                LOGGER.info(
-                        "Still stopping TaskSyncEventListener for Task Uid {} with state {}",
-                        consumerGroup, thread.getState());
-                thread.interrupt();
-
-                metronome.pause();
+        if (Thread.currentThread() == listenerThread) {
+            // The scaler's error handler calls this from the listener thread; waiting on itself would hang.
+            return;
+        }
+        synchronized (stopLock) {
+            stopping = true;
+            if (!closing) {
+                listenerThread.interrupt();
             }
-            catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+        }
+        // The caller may already be interrupted, and a plain join() would return at once.
+        Uninterruptibles.joinUninterruptibly(listenerThread, pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5));
+        if (listenerThread.isAlive()) {
+            LOGGER.warn("TaskSyncEventListener for Task Uid {} did not stop in time", consumerGroup);
+            return;
         }
         LOGGER.info(
                 "Stopped TaskSyncEventListener for Task Uid {}",
