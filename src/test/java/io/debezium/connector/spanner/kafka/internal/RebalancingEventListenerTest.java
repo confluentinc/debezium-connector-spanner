@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,6 +26,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.InterruptException;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.connector.spanner.SpannerConnectorConfig;
@@ -36,9 +38,23 @@ class RebalancingEventListenerTest {
 
     private final List<RuntimeException> errors = new CopyOnWriteArrayList<>();
 
+    private Set<Thread> threadsBefore;
+
+    @BeforeEach
+    void snapshotThreads() {
+        threadsBefore = InterruptSensitiveConsumer.liveThreads(THREAD_NAME);
+    }
+
     @AfterEach
     void clearInterruptFlag() {
         Thread.interrupted();
+    }
+
+    // Ignores listener threads left over from other tests in the same fork.
+    private Set<Thread> newListenerThreads() {
+        Set<Thread> threads = InterruptSensitiveConsumer.liveThreads(THREAD_NAME);
+        threads.removeAll(threadsBefore);
+        return threads;
     }
 
     @Test
@@ -54,7 +70,7 @@ class RebalancingEventListenerTest {
 
         assertThat(fake.closeCalls).hasValue(1);
         assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
         assertThat(Thread.currentThread().isInterrupted()).isFalse();
         assertThat(errors).isEmpty();
     }
@@ -87,6 +103,25 @@ class RebalancingEventListenerTest {
         assertThat(actionRan).isFalse();
     }
 
+    // With a poll that returns at once, the listener can see stopping and start closing before the interrupt lands.
+    @Test
+    void shutdownNeverInterruptsClose() throws InterruptedException {
+        for (int i = 0; i < 500; i++) {
+            InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
+            fake.pollMillis = 0;
+            fake.closeMillis = 1;
+            RebalancingEventListener listener = newListener(fake);
+            listener.listen(metadata -> {
+            });
+            assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+            listener.shutdown();
+
+            assertThat(fake.cleanCloses).as("shutdown %d", i).hasValue(1);
+        }
+        assertThat(errors).isEmpty();
+    }
+
     @Test
     void shutdownWaitsEvenWhenTheCallerIsInterrupted() throws InterruptedException {
         InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
@@ -100,7 +135,7 @@ class RebalancingEventListenerTest {
         Thread.currentThread().interrupt();
         listener.shutdown();
 
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(Thread.interrupted()).isTrue();
     }
@@ -121,7 +156,7 @@ class RebalancingEventListenerTest {
         }
 
         assertThat(fakes).allSatisfy(fake -> assertThat(fake.cleanCloses).hasValue(1));
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
     }
 
     @Test

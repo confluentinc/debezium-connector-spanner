@@ -36,6 +36,7 @@ public class RebalancingEventListener {
 
     private static final Logger LOGGER = getLogger(RebalancingEventListener.class);
 
+    // Keeps shutdown() short. If the broker is too slow to take the close, the member drops out after session.timeout.ms instead.
     private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     private final String consumerGroup;
@@ -49,6 +50,8 @@ public class RebalancingEventListener {
 
     private volatile Thread thread;
     private volatile boolean stopping;
+    private final Object stopLock = new Object();
+    private boolean closing; // guarded by stopLock
 
     private volatile BlockingConsumer<RebalanceEventMetadata> rebalancingAction;
 
@@ -140,8 +143,6 @@ public class RebalancingEventListener {
 
             }
             finally {
-                // Clear the interrupt from shutdown(), otherwise close() fails before leaving the group.
-                Thread.interrupted();
                 closeConsumer(listenerConsumer);
                 // After shutdown() this is a normal stop, not a failure.
                 if (!stopping) {
@@ -167,6 +168,12 @@ public class RebalancingEventListener {
     // close() also leaves the group, so no unsubscribe() first.
     @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
     private void closeConsumer(Consumer<?, ?> consumerToClose) {
+        // An interrupt makes close() fail before it leaves the group. Clear any that already landed;
+        // once closing is set, shutdown() won't send another.
+        synchronized (stopLock) {
+            closing = true;
+            Thread.interrupted();
+        }
         try {
             LOGGER.info("Task {} - closing rebalance handling consumer", task.getTaskUid());
             consumerToClose.close(CONSUMER_CLOSE_TIMEOUT);
@@ -186,9 +193,12 @@ public class RebalancingEventListener {
             return;
         }
 
-        stopping = true;
-        // Interrupt once. Interrupting again could land in the listener's close().
-        listenerThread.interrupt();
+        synchronized (stopLock) {
+            stopping = true;
+            if (!closing) {
+                listenerThread.interrupt();
+            }
+        }
         // doStop() often gets here already interrupted, and a plain join() would return at once.
         Uninterruptibles.joinUninterruptibly(listenerThread, pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5));
 

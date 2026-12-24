@@ -11,8 +11,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -27,6 +29,7 @@ final class InterruptSensitiveConsumer<K, V> {
     final AtomicInteger cleanCloses = new AtomicInteger();
     // How long close() takes; an interrupt during it fails the close, as with the real client.
     volatile long closeMillis;
+    volatile long pollMillis = 5;
 
     @SuppressWarnings({ "unchecked", "deprecation" })
     InterruptSensitiveConsumer() {
@@ -34,7 +37,7 @@ final class InterruptSensitiveConsumer<K, V> {
         when(consumer.poll(any(Duration.class))).thenAnswer(invocation -> {
             polled.countDown();
             throwIfInterrupted();
-            sleepInterruptibly(5);
+            sleepInterruptibly(pollMillis);
             return ConsumerRecords.empty();
         });
         doAnswer(invocation -> {
@@ -64,6 +67,9 @@ final class InterruptSensitiveConsumer<K, V> {
     }
 
     private static void sleepInterruptibly(long millis) {
+        if (millis == 0) {
+            return;
+        }
         try {
             Thread.sleep(millis);
         }
@@ -72,9 +78,9 @@ final class InterruptSensitiveConsumer<K, V> {
         }
     }
 
-    static long liveThreads(String name) {
+    static Set<Thread> liveThreads(String name) {
         return Thread.getAllStackTraces().keySet().stream()
                 .filter(t -> t.isAlive() && name.equals(t.getName()))
-                .count();
+                .collect(Collectors.toSet());
     }
 }

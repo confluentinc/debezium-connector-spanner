@@ -34,6 +34,7 @@ import io.debezium.util.Stopwatch;
 /** Consumes messages from the Sync Topic */
 public class TaskSyncEventListener {
     private static final Logger LOGGER = getLogger(TaskSyncEventListener.class);
+    // Keeps shutdown() short. If the broker is too slow to take the close, the member drops out after session.timeout.ms instead.
     private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
     private final String consumerGroup;
     private final String topic;
@@ -49,6 +50,8 @@ public class TaskSyncEventListener {
     private volatile Thread thread;
     // Stops the poll loop even if a handler swallows the interrupt.
     private volatile boolean stopping;
+    private final Object stopLock = new Object();
+    private boolean closing; // guarded by stopLock
 
     public TaskSyncEventListener(
                                  String consumerGroup,
@@ -127,15 +130,20 @@ public class TaskSyncEventListener {
             }
 
         }
+        catch (InterruptedException e) {
+            closeConsumer(consumer);
+            throw e;
+        }
         catch (Exception ex) {
             LOGGER.info("Shutdown consumer {} for ex {}", consumerGroup, ex);
-            shutdownConsumer(consumer);
+            closeConsumer(consumer);
             errorHandler.accept(new RuntimeException(ex));
             return;
         }
 
         thread = new Thread(
                 () -> {
+                    RuntimeException failure = null;
                     try {
                         long commitOffsetStart = System.currentTimeMillis();
                         LOGGER.info("Task {}, beginning to poll the sync topic", consumerGroup);
@@ -166,14 +174,13 @@ public class TaskSyncEventListener {
                                 return;
                             }
                             catch (Exception e) {
-                                reportError(
-                                        new SpannerConnectorException("Error during poll from the Sync Topic", e));
+                                failure = new SpannerConnectorException("Error during poll from the Sync Topic", e);
                                 return;
                             }
                         }
                     }
                     finally {
-                        shutdownConsumer(consumer);
+                        shutdownConsumer(consumer, failure);
                     }
                 },
                 "SpannerConnector-TaskSyncEventListener");
@@ -254,11 +261,11 @@ public class TaskSyncEventListener {
                 SyncEventProtos.SyncEvent.parseFrom(record.value()));
     }
 
-    private void shutdownConsumer(Consumer<String, byte[]> consumer) {
-        // Close first: the scaler's error handler throws.
+    private void shutdownConsumer(Consumer<String, byte[]> consumer, RuntimeException failure) {
+        // Close before reporting: the report can make the task call shutdown(), and the scaler's handler throws.
         closeConsumer(consumer);
         LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
-        reportError(new SpannerConnectorException("Lost connectivity to the sync topic"));
+        reportError(failure != null ? failure : new SpannerConnectorException("Lost connectivity to the sync topic"));
     }
 
     // After shutdown() this is a normal stop, not a failure. The scaler's handler would also hit the next monitor.
@@ -270,8 +277,13 @@ public class TaskSyncEventListener {
 
     @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
     private void closeConsumer(Consumer<String, byte[]> consumer) {
-        // With the interrupt flag set, close() fails early. Clear it and put it back afterwards.
-        final boolean interrupted = Thread.interrupted();
+        // With the interrupt flag set, close() fails early. Clear it and put it back afterwards;
+        // once closing is set, shutdown() won't send another.
+        final boolean interrupted;
+        synchronized (stopLock) {
+            closing = true;
+            interrupted = Thread.interrupted();
+        }
         try {
             LOGGER.info("TaskSyncEventListener, Shutting down consumer {}", consumerGroup);
             consumer.close(CONSUMER_CLOSE_TIMEOUT);
@@ -298,9 +310,12 @@ public class TaskSyncEventListener {
             // The scaler's error handler calls this from the listener thread; waiting on itself would hang.
             return;
         }
-        stopping = true;
-        // Interrupt once. Interrupting again could land in the listener's close().
-        listenerThread.interrupt();
+        synchronized (stopLock) {
+            stopping = true;
+            if (!closing) {
+                listenerThread.interrupt();
+            }
+        }
         // The caller may already be interrupted, and a plain join() would return at once.
         Uninterruptibles.joinUninterruptibly(listenerThread, pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5));
         if (listenerThread.isAlive()) {

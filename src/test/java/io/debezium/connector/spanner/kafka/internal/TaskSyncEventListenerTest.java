@@ -17,15 +17,19 @@ import static org.mockito.Mockito.when;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.InterruptException;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.connector.spanner.SpannerConnectorConfig;
@@ -38,9 +42,23 @@ class TaskSyncEventListenerTest {
 
     private final List<RuntimeException> errors = new CopyOnWriteArrayList<>();
 
+    private Set<Thread> threadsBefore;
+
+    @BeforeEach
+    void snapshotThreads() {
+        threadsBefore = InterruptSensitiveConsumer.liveThreads(THREAD_NAME);
+    }
+
     @AfterEach
     void clearInterruptFlag() {
         Thread.interrupted();
+    }
+
+    // Ignores listener threads left over from other tests in the same fork.
+    private Set<Thread> newListenerThreads() {
+        Set<Thread> threads = InterruptSensitiveConsumer.liveThreads(THREAD_NAME);
+        threads.removeAll(threadsBefore);
+        return threads;
     }
 
     @Test
@@ -56,7 +74,26 @@ class TaskSyncEventListenerTest {
         listener.shutdown();
 
         assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
+        assertThat(errors).isEmpty();
+    }
+
+    // With a poll that returns at once, the listener can see stopping and start closing before the interrupt lands.
+    @Test
+    void shutdownNeverInterruptsClose() throws InterruptedException {
+        for (int i = 0; i < 500; i++) {
+            InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+            fake.pollMillis = 0;
+            fake.closeMillis = 1;
+            offsets(fake, 0L, 0L);
+            TaskSyncEventListener listener = newListener(fake);
+            listener.start();
+            assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+            listener.shutdown();
+
+            assertThat(fake.cleanCloses).as("shutdown %d", i).hasValue(1);
+        }
         assertThat(errors).isEmpty();
     }
 
@@ -72,7 +109,7 @@ class TaskSyncEventListenerTest {
         Thread.currentThread().interrupt();
         listener.shutdown();
 
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(Thread.interrupted()).isTrue();
     }
@@ -97,7 +134,7 @@ class TaskSyncEventListenerTest {
 
         listener.shutdown();
 
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
         assertThat(fake.cleanCloses).hasValue(1);
     }
 
@@ -112,7 +149,49 @@ class TaskSyncEventListenerTest {
 
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(errors).anySatisfy(e -> assertThat(e).hasMessage("Error during seek back the Sync Topic"));
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
+        listener.shutdown();
+    }
+
+    @Test
+    void interruptDuringSeekBackClosesTheConsumerAndPropagates() {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 5L);
+        when(fake.consumer.poll(any(Duration.class))).thenAnswer(invocation -> {
+            throw new InterruptException(new InterruptedException());
+        });
+        TaskSyncEventListener listener = newListener(fake);
+
+        assertThatThrownBy(listener::start).isInstanceOf(InterruptedException.class);
+
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(errors).isEmpty();
+        assertThat(newListenerThreads()).isEmpty();
+    }
+
+    @Test
+    void pollFailureIsReportedOnceAfterTheConsumerCloses() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 0L);
+        when(fake.consumer.poll(any(Duration.class))).thenThrow(new KafkaException("poll failed"));
+        AtomicInteger closesAtReport = new AtomicInteger(-1);
+        TaskSyncEventListener listener = newListener(fake, error -> {
+            closesAtReport.set(fake.cleanCloses.get());
+            errors.add(error);
+        });
+
+        listener.start();
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            while (!newListenerThreads().isEmpty()) {
+                Thread.sleep(10);
+            }
+        });
+
+        assertThat(errors).singleElement().satisfies(e -> {
+            assertThat(e).hasMessage("Error during poll from the Sync Topic");
+            assertThat(e).hasCauseInstanceOf(KafkaException.class);
+        });
+        assertThat(closesAtReport).hasValue(1);
         listener.shutdown();
     }
 
@@ -125,7 +204,7 @@ class TaskSyncEventListenerTest {
         assertThatThrownBy(listener::start).isInstanceOf(KafkaException.class).hasMessage("offsets failed");
 
         assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(newListenerThreads()).isEmpty();
         listener.shutdown();
     }
 
@@ -146,7 +225,7 @@ class TaskSyncEventListenerTest {
         listener.start();
 
         assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
-            while (InterruptSensitiveConsumer.liveThreads(THREAD_NAME) > 0) {
+            while (!newListenerThreads().isEmpty()) {
                 Thread.sleep(10);
             }
         });
