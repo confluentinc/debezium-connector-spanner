@@ -1,0 +1,153 @@
+/*
+ * Copyright Debezium Authors.
+ *
+ * Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.debezium.connector.spanner.kafka.internal;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.TopicPartition;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import io.debezium.connector.spanner.SpannerConnectorConfig;
+
+class TaskSyncEventListenerTest {
+
+    private static final String THREAD_NAME = "SpannerConnector-TaskSyncEventListener";
+    private static final String TOPIC = "sync-topic";
+    private static final TopicPartition PARTITION = new TopicPartition(TOPIC, 0);
+
+    private final List<RuntimeException> errors = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void clearInterruptFlag() {
+        Thread.interrupted();
+    }
+
+    @Test
+    void shutdownClosesTheConsumerCleanly() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 0L);
+        TaskSyncEventListener listener = newListener(fake);
+
+        fake.closeMillis = 300;
+        listener.start();
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        listener.shutdown();
+
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+    }
+
+    @Test
+    void shutdownWaitsEvenWhenTheCallerIsInterrupted() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 0L);
+        TaskSyncEventListener listener = newListener(fake);
+        fake.closeMillis = 300;
+        listener.start();
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        Thread.currentThread().interrupt();
+        listener.shutdown();
+
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(Thread.interrupted()).isTrue();
+    }
+
+    @Test
+    void seekBackFailureClosesTheConsumerAndStartsNoThread() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 5L);
+        when(fake.consumer.poll(any(Duration.class))).thenThrow(new KafkaException("poll failed"));
+        TaskSyncEventListener listener = newListener(fake);
+
+        listener.start();
+
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(errors).anySatisfy(e -> assertThat(e).hasMessage("Error during seek back the Sync Topic"));
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        listener.shutdown();
+    }
+
+    @Test
+    void offsetLookupFailureClosesTheConsumerAndPropagates() {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        when(fake.consumer.endOffsets(anyCollection())).thenThrow(new KafkaException("offsets failed"));
+        TaskSyncEventListener listener = newListener(fake);
+
+        assertThatThrownBy(listener::start).isInstanceOf(KafkaException.class).hasMessage("offsets failed");
+
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        listener.shutdown();
+    }
+
+    // Same shape as SpannerConnector.onError, the scaler's error handler.
+    @Test
+    void errorHandlerThatShutsDownTheListenerDoesNotHang() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 0L);
+        AtomicReference<TaskSyncEventListener> listenerRef = new AtomicReference<>();
+        TaskSyncEventListener listener = newListener(fake, error -> {
+            listenerRef.get().shutdown();
+            throw error;
+        });
+        listenerRef.set(listener);
+
+        listener.start();
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), listener::shutdown);
+
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+    }
+
+    private static void offsets(InterruptSensitiveConsumer<String, byte[]> fake, long begin, long end) {
+        when(fake.consumer.beginningOffsets(anyCollection())).thenReturn(Map.of(PARTITION, begin));
+        when(fake.consumer.endOffsets(anyCollection())).thenReturn(Map.of(PARTITION, end));
+    }
+
+    private TaskSyncEventListener newListener(InterruptSensitiveConsumer<String, byte[]> fake) {
+        return newListener(fake, errors::add);
+    }
+
+    @SuppressWarnings("unchecked")
+    private TaskSyncEventListener newListener(InterruptSensitiveConsumer<String, byte[]> fake, Consumer<RuntimeException> errorHandler) {
+        SpannerConnectorConfig config = mock(SpannerConnectorConfig.class);
+        when(config.syncPollDuration()).thenReturn(10);
+        when(config.syncCommitOffsetsTimeout()).thenReturn(1000);
+        when(config.syncCommitOffsetsInterval()).thenReturn(60_000);
+
+        SyncEventConsumerFactory<String, byte[]> factory = mock(SyncEventConsumerFactory.class);
+        when(factory.getConfig()).thenReturn(config);
+        when(factory.isAutoCommitEnabled()).thenReturn(true);
+        when(factory.createConsumer(anyString())).thenReturn(fake.consumer);
+
+        TaskSyncEventListener listener = new TaskSyncEventListener("task-uid", TOPIC, factory, true, errorHandler);
+        listener.subscribe((event, metadata) -> {
+        });
+        return listener;
+    }
+}
