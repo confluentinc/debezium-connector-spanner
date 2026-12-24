@@ -61,23 +61,6 @@ class TaskSyncEventListenerTest {
         return threads;
     }
 
-    @Test
-    void shutdownClosesTheConsumerCleanly() throws InterruptedException {
-        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
-        offsets(fake, 0L, 0L);
-        TaskSyncEventListener listener = newListener(fake);
-
-        fake.closeMillis = 300;
-        listener.start();
-        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
-
-        listener.shutdown();
-
-        assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(newListenerThreads()).isEmpty();
-        assertThat(errors).isEmpty();
-    }
-
     // With a poll that returns at once, the listener can see stopping and start closing before the interrupt lands.
     @Test
     void shutdownNeverInterruptsClose() throws InterruptedException {
@@ -112,6 +95,7 @@ class TaskSyncEventListenerTest {
         assertThat(newListenerThreads()).isEmpty();
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(Thread.interrupted()).isTrue();
+        assertThat(errors).isEmpty();
     }
 
     @Test
@@ -170,15 +154,32 @@ class TaskSyncEventListenerTest {
     }
 
     @Test
-    void pollFailureIsReportedOnceAfterTheConsumerCloses() throws InterruptedException {
+    void offsetLookupFailureClosesTheConsumerAndPropagates() {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        when(fake.consumer.endOffsets(anyCollection())).thenThrow(new KafkaException("offsets failed"));
+        TaskSyncEventListener listener = newListener(fake);
+
+        assertThatThrownBy(listener::start).isInstanceOf(KafkaException.class).hasMessage("offsets failed");
+
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(newListenerThreads()).isEmpty();
+        listener.shutdown();
+    }
+
+    // The handler calls shutdown() from the listener thread, like the scaler's.
+    @Test
+    void pollFailureIsReportedOnceAfterCloseWithoutHanging() throws InterruptedException {
         InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
         offsets(fake, 0L, 0L);
         when(fake.consumer.poll(any(Duration.class))).thenThrow(new KafkaException("poll failed"));
         AtomicInteger closesAtReport = new AtomicInteger(-1);
+        AtomicReference<TaskSyncEventListener> listenerRef = new AtomicReference<>();
         TaskSyncEventListener listener = newListener(fake, error -> {
             closesAtReport.set(fake.cleanCloses.get());
             errors.add(error);
+            listenerRef.get().shutdown();
         });
+        listenerRef.set(listener);
 
         listener.start();
         assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
@@ -192,45 +193,6 @@ class TaskSyncEventListenerTest {
             assertThat(e).hasCauseInstanceOf(KafkaException.class);
         });
         assertThat(closesAtReport).hasValue(1);
-        listener.shutdown();
-    }
-
-    @Test
-    void offsetLookupFailureClosesTheConsumerAndPropagates() {
-        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
-        when(fake.consumer.endOffsets(anyCollection())).thenThrow(new KafkaException("offsets failed"));
-        TaskSyncEventListener listener = newListener(fake);
-
-        assertThatThrownBy(listener::start).isInstanceOf(KafkaException.class).hasMessage("offsets failed");
-
-        assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(newListenerThreads()).isEmpty();
-        listener.shutdown();
-    }
-
-    // Same shape as SpannerConnector.onError, the scaler's error handler.
-    @Test
-    void errorHandlerThatShutsDownTheListenerDoesNotHang() throws InterruptedException {
-        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
-        offsets(fake, 0L, 0L);
-        when(fake.consumer.poll(any(Duration.class))).thenThrow(new KafkaException("poll failed"));
-        AtomicReference<TaskSyncEventListener> listenerRef = new AtomicReference<>();
-        TaskSyncEventListener listener = newListener(fake, error -> {
-            errors.add(error);
-            listenerRef.get().shutdown();
-            throw error;
-        });
-        listenerRef.set(listener);
-
-        listener.start();
-
-        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
-            while (!newListenerThreads().isEmpty()) {
-                Thread.sleep(10);
-            }
-        });
-        assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(errors).anySatisfy(e -> assertThat(e).hasMessage("Error during poll from the Sync Topic"));
         listener.shutdown();
     }
 

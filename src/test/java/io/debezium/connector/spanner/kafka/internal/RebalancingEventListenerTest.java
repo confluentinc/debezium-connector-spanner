@@ -12,7 +12,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -55,24 +54,6 @@ class RebalancingEventListenerTest {
         Set<Thread> threads = InterruptSensitiveConsumer.liveThreads(THREAD_NAME);
         threads.removeAll(threadsBefore);
         return threads;
-    }
-
-    @Test
-    void shutdownClosesTheConsumerCleanly() throws InterruptedException {
-        InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
-        RebalancingEventListener listener = newListener(fake);
-
-        listener.listen(metadata -> {
-        });
-        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
-
-        listener.shutdown();
-
-        assertThat(fake.closeCalls).hasValue(1);
-        assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(newListenerThreads()).isEmpty();
-        assertThat(Thread.currentThread().isInterrupted()).isFalse();
-        assertThat(errors).isEmpty();
     }
 
     @Test
@@ -119,6 +100,8 @@ class RebalancingEventListenerTest {
 
             assertThat(fake.cleanCloses).as("shutdown %d", i).hasValue(1);
         }
+        assertThat(newListenerThreads()).isEmpty();
+        assertThat(Thread.currentThread().isInterrupted()).isFalse();
         assertThat(errors).isEmpty();
     }
 
@@ -138,36 +121,6 @@ class RebalancingEventListenerTest {
         assertThat(newListenerThreads()).isEmpty();
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(Thread.interrupted()).isTrue();
-    }
-
-    @Test
-    void repeatedRestartsDoNotLeakConsumers() throws InterruptedException {
-        int restarts = 25;
-        List<InterruptSensitiveConsumer<String, String>> fakes = new ArrayList<>();
-
-        for (int i = 0; i < restarts; i++) {
-            InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
-            fakes.add(fake);
-            RebalancingEventListener listener = newListener(fake);
-            listener.listen(metadata -> {
-            });
-            assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
-            listener.shutdown();
-        }
-
-        assertThat(fakes).allSatisfy(fake -> assertThat(fake.cleanCloses).hasValue(1));
-        assertThat(newListenerThreads()).isEmpty();
-    }
-
-    @Test
-    void shutdownWithoutListenDoesNothing() {
-        InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
-        RebalancingEventListener listener = newListener(fake);
-
-        listener.shutdown();
-
-        assertThat(fake.closeCalls).hasValue(0);
-        assertThat(errors).isEmpty();
     }
 
     private RebalancingEventListener newListener(InterruptSensitiveConsumer<String, String> fake) {

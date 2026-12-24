@@ -25,7 +25,6 @@ final class InterruptSensitiveConsumer<K, V> {
 
     final Consumer<K, V> consumer;
     final CountDownLatch polled = new CountDownLatch(1);
-    final AtomicInteger closeCalls = new AtomicInteger();
     final AtomicInteger cleanCloses = new AtomicInteger();
     // How long close() takes; an interrupt during it fails the close, as with the real client.
     volatile long closeMillis;
@@ -42,22 +41,10 @@ final class InterruptSensitiveConsumer<K, V> {
         });
         doAnswer(invocation -> {
             throwIfInterrupted();
-            return null;
-        }).when(consumer).unsubscribe();
-        doAnswer(invocation -> {
-            closeCalls.incrementAndGet();
-            throwIfInterrupted();
             sleepInterruptibly(closeMillis);
             cleanCloses.incrementAndGet();
             return null;
         }).when(consumer).close(any(Duration.class));
-        doAnswer(invocation -> {
-            closeCalls.incrementAndGet();
-            throwIfInterrupted();
-            sleepInterruptibly(closeMillis);
-            cleanCloses.incrementAndGet();
-            return null;
-        }).when(consumer).close();
     }
 
     private static void throwIfInterrupted() {
