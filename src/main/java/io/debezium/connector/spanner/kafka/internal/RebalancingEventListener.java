@@ -18,6 +18,8 @@ import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+
 import io.debezium.connector.spanner.SpannerConnectorTask;
 import io.debezium.connector.spanner.exception.SpannerConnectorException;
 import io.debezium.connector.spanner.kafka.internal.model.RebalanceEventMetadata;
@@ -180,19 +182,14 @@ public class RebalancingEventListener {
 
         // Interrupt once. Interrupting again could land in the listener's close().
         listenerThread.interrupt();
-        try {
-            listenerThread.join(pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5).toMillis());
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        // doStop() often gets here already interrupted, and a plain join() would return at once.
+        Uninterruptibles.joinUninterruptibly(listenerThread, pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5));
 
         if (listenerThread.isAlive()) {
             LOGGER.warn("Task {} - rebalancing event listener did not stop in time", task.getTaskUid());
+            return;
         }
-        else {
-            LOGGER.info("Task {} - finished shutting down rebalancing event listener", task.getTaskUid());
-        }
+        LOGGER.info("Task {} - finished shutting down rebalancing event listener", task.getTaskUid());
         this.thread = null;
     }
 

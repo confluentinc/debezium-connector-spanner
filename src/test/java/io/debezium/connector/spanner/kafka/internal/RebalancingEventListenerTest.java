@@ -52,6 +52,24 @@ class RebalancingEventListenerTest {
     }
 
     @Test
+    void shutdownWaitsEvenWhenTheCallerIsInterrupted() throws InterruptedException {
+        InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
+        RebalancingEventListener listener = newListener(fake);
+        fake.closeMillis = 300;
+        listener.listen(metadata -> {
+        });
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        // doStop() reaches destroy() with the flag already set by the partition thread pool.
+        Thread.currentThread().interrupt();
+        listener.shutdown();
+
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(Thread.interrupted()).isTrue();
+    }
+
+    @Test
     void repeatedRestartsDoNotLeakConsumers() throws InterruptedException {
         int restarts = 25;
         List<InterruptSensitiveConsumer<String, String>> fakes = new ArrayList<>();

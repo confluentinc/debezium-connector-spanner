@@ -48,13 +48,31 @@ class TaskSyncEventListenerTest {
         offsets(fake, 0L, 0L);
         TaskSyncEventListener listener = newListener(fake);
 
+        fake.closeMillis = 300;
         listener.start();
         assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
 
         listener.shutdown();
 
-        assertThat(fake.closeCalls).hasValue(1);
+        assertThat(fake.cleanCloses).hasValue(1);
         assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+    }
+
+    @Test
+    void shutdownWaitsEvenWhenTheCallerIsInterrupted() throws InterruptedException {
+        InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
+        offsets(fake, 0L, 0L);
+        TaskSyncEventListener listener = newListener(fake);
+        fake.closeMillis = 300;
+        listener.start();
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        Thread.currentThread().interrupt();
+        listener.shutdown();
+
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(Thread.interrupted()).isTrue();
     }
 
     @Test
@@ -102,7 +120,7 @@ class TaskSyncEventListenerTest {
 
         assertTimeoutPreemptively(Duration.ofSeconds(10), listener::shutdown);
 
-        assertThat(fake.closeCalls).hasValue(1);
+        assertThat(fake.cleanCloses).hasValue(1);
         assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
     }
 

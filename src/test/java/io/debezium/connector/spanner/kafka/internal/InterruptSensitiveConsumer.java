@@ -25,6 +25,8 @@ final class InterruptSensitiveConsumer<K, V> {
     final CountDownLatch polled = new CountDownLatch(1);
     final AtomicInteger closeCalls = new AtomicInteger();
     final AtomicInteger cleanCloses = new AtomicInteger();
+    // How long close() takes; an interrupt during it fails the close, as with the real client.
+    volatile long closeMillis;
 
     @SuppressWarnings({ "unchecked", "deprecation" })
     InterruptSensitiveConsumer() {
@@ -32,12 +34,7 @@ final class InterruptSensitiveConsumer<K, V> {
         when(consumer.poll(any(Duration.class))).thenAnswer(invocation -> {
             polled.countDown();
             throwIfInterrupted();
-            try {
-                Thread.sleep(5);
-            }
-            catch (InterruptedException e) {
-                throw new InterruptException(e);
-            }
+            sleepInterruptibly(5);
             return ConsumerRecords.empty();
         });
         doAnswer(invocation -> {
@@ -47,12 +44,14 @@ final class InterruptSensitiveConsumer<K, V> {
         doAnswer(invocation -> {
             closeCalls.incrementAndGet();
             throwIfInterrupted();
+            sleepInterruptibly(closeMillis);
             cleanCloses.incrementAndGet();
             return null;
         }).when(consumer).close(any(Duration.class));
         doAnswer(invocation -> {
             closeCalls.incrementAndGet();
             throwIfInterrupted();
+            sleepInterruptibly(closeMillis);
             cleanCloses.incrementAndGet();
             return null;
         }).when(consumer).close();
@@ -61,6 +60,15 @@ final class InterruptSensitiveConsumer<K, V> {
     private static void throwIfInterrupted() {
         if (Thread.interrupted()) {
             throw new InterruptException(new InterruptedException());
+        }
+    }
+
+    private static void sleepInterruptibly(long millis) {
+        try {
+            Thread.sleep(millis);
+        }
+        catch (InterruptedException e) {
+            throw new InterruptException(e);
         }
     }
 
