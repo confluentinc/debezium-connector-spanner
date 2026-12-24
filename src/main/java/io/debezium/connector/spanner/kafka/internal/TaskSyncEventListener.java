@@ -35,6 +35,7 @@ import io.debezium.util.Stopwatch;
 /** Consumes messages from the Sync Topic */
 public class TaskSyncEventListener {
     private static final Logger LOGGER = getLogger(TaskSyncEventListener.class);
+    private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
     private final String consumerGroup;
     private final String topic;
     private final boolean seekBackToPreviousEpoch;
@@ -82,10 +83,17 @@ public class TaskSyncEventListener {
         List<TopicPartition> assignment = List.of(topicPartition);
 
         Consumer<String, byte[]> consumer = consumerFactory.createConsumer(consumerGroup);
-        consumer.assign(assignment);
-
-        Long endOffset = consumer.endOffsets(assignment).get(topicPartition);
-        Long beginOffset = consumer.beginningOffsets(assignment).get(topicPartition);
+        final long endOffset;
+        final long beginOffset;
+        try {
+            consumer.assign(assignment);
+            endOffset = consumer.endOffsets(assignment).get(topicPartition);
+            beginOffset = consumer.beginningOffsets(assignment).get(topicPartition);
+        }
+        catch (RuntimeException e) {
+            closeConsumer(consumer);
+            throw e;
+        }
 
         long startOffset = Math.max(endOffset - 1, beginOffset);
 
@@ -112,6 +120,7 @@ public class TaskSyncEventListener {
                 }
                 catch (Exception e) {
                     LOGGER.info("Task {}, Error during seek back the Sync Topic {}", consumerGroup);
+                    closeConsumer(consumer);
                     errorHandler.accept(
                             new SpannerConnectorException("Error during seek back the Sync Topic", e));
                     return;
@@ -123,6 +132,7 @@ public class TaskSyncEventListener {
             LOGGER.info("Shutdown consumer {} for ex {}", consumerGroup, ex);
             shutdownConsumer(consumer);
             errorHandler.accept(new RuntimeException(ex));
+            return;
         }
 
         thread = new Thread(
@@ -246,15 +256,25 @@ public class TaskSyncEventListener {
     }
 
     private void shutdownConsumer(Consumer<String, byte[]> consumer) {
+        // Close first: the scaler's error handler throws.
+        closeConsumer(consumer);
+        LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
+        errorHandler.accept(new SpannerConnectorException("Lost connectivity to the sync topic"));
+    }
+
+    @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
+    private void closeConsumer(Consumer<String, byte[]> consumer) {
+        // With the interrupt flag set, close() fails early. Clear it and put it back afterwards.
+        final boolean interrupted = Thread.interrupted();
         try {
-            LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
-            errorHandler.accept(new SpannerConnectorException("Lost connectivity to the sync topic"));
             LOGGER.info("TaskSyncEventListener, Shutting down consumer {}", consumerGroup);
-            consumer.unsubscribe();
-            consumer.close();
+            consumer.close(CONSUMER_CLOSE_TIMEOUT);
         }
-        catch (org.apache.kafka.common.errors.InterruptException e) {
-            if (!Thread.currentThread().isInterrupted()) {
+        catch (Exception e) {
+            LOGGER.warn("TaskSyncEventListener, exception while closing consumer {}", consumerGroup, e);
+        }
+        finally {
+            if (interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
@@ -265,6 +285,10 @@ public class TaskSyncEventListener {
                 "Stopping TaskSyncEventListener for Task Uid {}",
                 consumerGroup);
         if (thread == null) {
+            return;
+        }
+        if (Thread.currentThread() == thread) {
+            // The scaler's error handler calls this from the listener thread; waiting on itself would hang.
             return;
         }
         thread.interrupt();

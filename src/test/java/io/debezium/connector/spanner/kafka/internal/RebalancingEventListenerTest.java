@@ -1,0 +1,101 @@
+/*
+ * Copyright Debezium Authors.
+ *
+ * Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.debezium.connector.spanner.kafka.internal;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import io.debezium.connector.spanner.SpannerConnectorConfig;
+import io.debezium.connector.spanner.SpannerConnectorTask;
+
+class RebalancingEventListenerTest {
+
+    private static final String THREAD_NAME = "SpannerConnector-RebalancingEventListener";
+
+    private final List<RuntimeException> errors = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void clearInterruptFlag() {
+        Thread.interrupted();
+    }
+
+    @Test
+    void shutdownClosesTheConsumerCleanly() throws InterruptedException {
+        InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
+        RebalancingEventListener listener = newListener(fake);
+
+        listener.listen(metadata -> {
+        });
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        listener.shutdown();
+
+        assertThat(fake.closeCalls).hasValue(1);
+        assertThat(fake.cleanCloses).hasValue(1);
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    }
+
+    @Test
+    void repeatedRestartsDoNotLeakConsumers() throws InterruptedException {
+        int restarts = 25;
+        List<InterruptSensitiveConsumer<String, String>> fakes = new ArrayList<>();
+
+        for (int i = 0; i < restarts; i++) {
+            InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
+            fakes.add(fake);
+            RebalancingEventListener listener = newListener(fake);
+            listener.listen(metadata -> {
+            });
+            assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+            listener.shutdown();
+        }
+
+        assertThat(fakes).allSatisfy(fake -> assertThat(fake.cleanCloses).hasValue(1));
+        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+    }
+
+    @Test
+    void shutdownWithoutListenDoesNothing() {
+        InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
+        RebalancingEventListener listener = newListener(fake);
+
+        listener.shutdown();
+
+        assertThat(fake.closeCalls).hasValue(0);
+        assertThat(errors).isEmpty();
+    }
+
+    @SuppressWarnings("unchecked")
+    private RebalancingEventListener newListener(InterruptSensitiveConsumer<String, String> fake) {
+        SpannerConnectorConfig config = mock(SpannerConnectorConfig.class);
+        when(config.rebalancingPollDuration()).thenReturn(10);
+        when(config.rebalancingCommitOffsetsTimeout()).thenReturn(1000);
+        when(config.rebalancingCommitOffsetsInterval()).thenReturn(60_000);
+
+        RebalancingConsumerFactory<String, String> factory = mock(RebalancingConsumerFactory.class);
+        when(factory.getConfig()).thenReturn(config);
+        when(factory.createSubscribeConsumer(anyString(), anyString(), any())).thenReturn(fake.consumer);
+
+        SpannerConnectorTask task = mock(SpannerConnectorTask.class);
+        when(task.getTaskUid()).thenReturn("task-uid");
+
+        return new RebalancingEventListener(task, "connector", "rebalancing-topic", Duration.ofSeconds(1),
+                factory, errors::add);
+    }
+}
