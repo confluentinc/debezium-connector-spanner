@@ -36,7 +36,7 @@ public class RebalancingEventListener {
 
     private static final Logger LOGGER = getLogger(RebalancingEventListener.class);
 
-    // Keeps shutdown() short. If the broker is too slow to take the close, the member drops out after session.timeout.ms instead.
+    // Short so shutdown() doesn't hang on a slow broker; the group then drops us after session.timeout.ms.
     private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     private final String consumerGroup;
@@ -168,8 +168,7 @@ public class RebalancingEventListener {
     // close() also leaves the group, so no unsubscribe() first.
     @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
     private void closeConsumer(Consumer<?, ?> consumerToClose) {
-        // An interrupt makes close() fail before it leaves the group. Clear any that already landed;
-        // once closing is set, shutdown() won't send another.
+        // close() fails if interrupted. Clear any pending interrupt; shutdown() won't send one after this.
         synchronized (stopLock) {
             closing = true;
             Thread.interrupted();
@@ -199,7 +198,7 @@ public class RebalancingEventListener {
                 listenerThread.interrupt();
             }
         }
-        // doStop() often gets here already interrupted, and a plain join() would return at once.
+        // The caller may already be interrupted (see doStop()), so a plain join() wouldn't wait.
         Uninterruptibles.joinUninterruptibly(listenerThread, pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5));
 
         if (listenerThread.isAlive()) {

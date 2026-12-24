@@ -34,7 +34,7 @@ import io.debezium.util.Stopwatch;
 /** Consumes messages from the Sync Topic */
 public class TaskSyncEventListener {
     private static final Logger LOGGER = getLogger(TaskSyncEventListener.class);
-    // Keeps shutdown() short. If the broker is too slow to take the close, the member drops out after session.timeout.ms instead.
+    // Short so shutdown() doesn't hang on a slow broker.
     private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
     private final String consumerGroup;
     private final String topic;
@@ -262,13 +262,13 @@ public class TaskSyncEventListener {
     }
 
     private void shutdownConsumer(Consumer<String, byte[]> consumer, RuntimeException failure) {
-        // Close before reporting: the report can make the task call shutdown(), and the scaler's handler throws.
+        // Close first: a report can trigger shutdown(), and the scaler's handler throws.
         closeConsumer(consumer);
         LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
         reportError(failure != null ? failure : new SpannerConnectorException("Lost connectivity to the sync topic"));
     }
 
-    // After shutdown() this is a normal stop, not a failure. The scaler's handler would also hit the next monitor.
+    // After shutdown() it's a normal stop, not a failure, and the scaler's handler would stop the next monitor.
     private void reportError(RuntimeException e) {
         if (!stopping) {
             errorHandler.accept(e);
@@ -277,8 +277,7 @@ public class TaskSyncEventListener {
 
     @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
     private void closeConsumer(Consumer<String, byte[]> consumer) {
-        // With the interrupt flag set, close() fails early. Clear it and put it back afterwards;
-        // once closing is set, shutdown() won't send another.
+        // close() fails if interrupted. Clear the flag (restored below); shutdown() won't interrupt after this.
         final boolean interrupted;
         synchronized (stopLock) {
             closing = true;
@@ -316,7 +315,7 @@ public class TaskSyncEventListener {
                 listenerThread.interrupt();
             }
         }
-        // The caller may already be interrupted, and a plain join() would return at once.
+        // The caller may already be interrupted (see doStop()), so a plain join() wouldn't wait.
         Uninterruptibles.joinUninterruptibly(listenerThread, pollDuration.plus(CONSUMER_CLOSE_TIMEOUT).plusSeconds(5));
         if (listenerThread.isAlive()) {
             LOGGER.warn("TaskSyncEventListener for Task Uid {} did not stop in time", consumerGroup);
