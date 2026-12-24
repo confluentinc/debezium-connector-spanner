@@ -48,6 +48,7 @@ public class RebalancingEventListener {
     private volatile Consumer<?, ?> consumer;
 
     private volatile Thread thread;
+    private volatile boolean stopping;
 
     private volatile BlockingConsumer<RebalanceEventMetadata> rebalancingAction;
 
@@ -115,7 +116,7 @@ public class RebalancingEventListener {
             try {
                 long commitOffsetStart = System.currentTimeMillis();
                 Instant lastUpdatedTime = Instant.now();
-                while (!Thread.currentThread().isInterrupted()) {
+                while (!stopping && !Thread.currentThread().isInterrupted()) {
                     try {
                         consumer.poll(pollDuration);
 
@@ -142,13 +143,18 @@ public class RebalancingEventListener {
                 // Clear the interrupt from shutdown(), otherwise close() fails before leaving the group.
                 Thread.interrupted();
                 closeConsumer(listenerConsumer);
-                LOGGER.info("Task {} - lost connectivity to rebalance topic", task.getTaskUid());
-                errorHandler.accept(new SpannerConnectorException("Error during poll from the Rebalance Topic"));
+                // After shutdown() this is a normal stop, not a failure.
+                if (!stopping) {
+                    LOGGER.info("Task {} - lost connectivity to rebalance topic", task.getTaskUid());
+                    errorHandler.accept(new SpannerConnectorException("Error during poll from the Rebalance Topic"));
+                }
             }
         }, "SpannerConnector-RebalancingEventListener");
 
         thread.setUncaughtExceptionHandler((t, ex) -> {
-            errorHandler.accept(new SpannerConnectorException("Error during poll from the Rebalance Topic", ex));
+            if (!stopping) {
+                errorHandler.accept(new SpannerConnectorException("Error during poll from the Rebalance Topic", ex));
+            }
         });
         LOGGER.info("Task {} - starting rebalancing event listener", task.getTaskUid());
         thread.start();
@@ -180,6 +186,7 @@ public class RebalancingEventListener {
             return;
         }
 
+        stopping = true;
         // Interrupt once. Interrupting again could land in the listener's close().
         listenerThread.interrupt();
         // doStop() often gets here already interrupted, and a plain join() would return at once.
@@ -189,6 +196,8 @@ public class RebalancingEventListener {
             LOGGER.warn("Task {} - rebalancing event listener did not stop in time", task.getTaskUid());
             return;
         }
+        // A poll during the wait may have scheduled a new rebalance action.
+        this.resettableDelayedAction.clear();
         LOGGER.info("Task {} - finished shutting down rebalancing event listener", task.getTaskUid());
         this.thread = null;
     }

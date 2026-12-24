@@ -57,6 +57,7 @@ class TaskSyncEventListenerTest {
 
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(errors).isEmpty();
     }
 
     @Test
@@ -133,20 +134,25 @@ class TaskSyncEventListenerTest {
     void errorHandlerThatShutsDownTheListenerDoesNotHang() throws InterruptedException {
         InterruptSensitiveConsumer<String, byte[]> fake = new InterruptSensitiveConsumer<>();
         offsets(fake, 0L, 0L);
+        when(fake.consumer.poll(any(Duration.class))).thenThrow(new KafkaException("poll failed"));
         AtomicReference<TaskSyncEventListener> listenerRef = new AtomicReference<>();
         TaskSyncEventListener listener = newListener(fake, error -> {
+            errors.add(error);
             listenerRef.get().shutdown();
             throw error;
         });
         listenerRef.set(listener);
 
         listener.start();
-        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
 
-        assertTimeoutPreemptively(Duration.ofSeconds(10), listener::shutdown);
-
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            while (InterruptSensitiveConsumer.liveThreads(THREAD_NAME) > 0) {
+                Thread.sleep(10);
+            }
+        });
         assertThat(fake.cleanCloses).hasValue(1);
-        assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
+        assertThat(errors).anySatisfy(e -> assertThat(e).hasMessage("Error during poll from the Sync Topic"));
+        listener.shutdown();
     }
 
     private static void offsets(InterruptSensitiveConsumer<String, byte[]> fake, long begin, long end) {

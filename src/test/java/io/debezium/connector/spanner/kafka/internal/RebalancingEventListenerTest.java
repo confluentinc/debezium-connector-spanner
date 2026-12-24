@@ -16,7 +16,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.InterruptException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -49,6 +56,35 @@ class RebalancingEventListenerTest {
         assertThat(fake.cleanCloses).hasValue(1);
         assertThat(InterruptSensitiveConsumer.liveThreads(THREAD_NAME)).isZero();
         assertThat(Thread.currentThread().isInterrupted()).isFalse();
+        assertThat(errors).isEmpty();
+    }
+
+    @Test
+    void rebalanceSeenDuringShutdownDoesNotRunItsAction() throws InterruptedException {
+        InterruptSensitiveConsumer<String, String> fake = new InterruptSensitiveConsumer<>();
+        AtomicReference<ConsumerRebalanceListener> rebalanceListener = new AtomicReference<>();
+        when(fake.consumer.groupMetadata()).thenReturn(new ConsumerGroupMetadata("connector"));
+        when(fake.consumer.poll(any(Duration.class))).thenAnswer(invocation -> {
+            fake.polled.countDown();
+            try {
+                Thread.sleep(5);
+                return ConsumerRecords.empty();
+            }
+            catch (InterruptedException e) {
+                // The poll that sees the interrupt also completes a rebalance.
+                rebalanceListener.get().onPartitionsAssigned(List.of(new TopicPartition("rebalancing-topic", 0)));
+                throw new InterruptException(e);
+            }
+        });
+        RebalancingEventListener listener = newListener(fake, Duration.ofMillis(200), rebalanceListener);
+        AtomicBoolean actionRan = new AtomicBoolean();
+        listener.listen(metadata -> actionRan.set(true));
+        assertThat(fake.polled.await(5, TimeUnit.SECONDS)).isTrue();
+
+        listener.shutdown();
+        Thread.sleep(500);
+
+        assertThat(actionRan).isFalse();
     }
 
     @Test
@@ -99,8 +135,13 @@ class RebalancingEventListenerTest {
         assertThat(errors).isEmpty();
     }
 
-    @SuppressWarnings("unchecked")
     private RebalancingEventListener newListener(InterruptSensitiveConsumer<String, String> fake) {
+        return newListener(fake, Duration.ofSeconds(1), new AtomicReference<>());
+    }
+
+    @SuppressWarnings("unchecked")
+    private RebalancingEventListener newListener(InterruptSensitiveConsumer<String, String> fake, Duration rebalanceWait,
+                                                 AtomicReference<ConsumerRebalanceListener> rebalanceListener) {
         SpannerConnectorConfig config = mock(SpannerConnectorConfig.class);
         when(config.rebalancingPollDuration()).thenReturn(10);
         when(config.rebalancingCommitOffsetsTimeout()).thenReturn(1000);
@@ -108,12 +149,15 @@ class RebalancingEventListenerTest {
 
         RebalancingConsumerFactory<String, String> factory = mock(RebalancingConsumerFactory.class);
         when(factory.getConfig()).thenReturn(config);
-        when(factory.createSubscribeConsumer(anyString(), anyString(), any())).thenReturn(fake.consumer);
+        when(factory.createSubscribeConsumer(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            rebalanceListener.set(invocation.getArgument(2));
+            return fake.consumer;
+        });
 
         SpannerConnectorTask task = mock(SpannerConnectorTask.class);
         when(task.getTaskUid()).thenReturn("task-uid");
 
-        return new RebalancingEventListener(task, "connector", "rebalancing-topic", Duration.ofSeconds(1),
+        return new RebalancingEventListener(task, "connector", "rebalancing-topic", rebalanceWait,
                 factory, errors::add);
     }
 }

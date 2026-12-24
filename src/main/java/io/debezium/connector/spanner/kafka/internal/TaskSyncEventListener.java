@@ -166,7 +166,7 @@ public class TaskSyncEventListener {
                                 return;
                             }
                             catch (Exception e) {
-                                errorHandler.accept(
+                                reportError(
                                         new SpannerConnectorException("Error during poll from the Sync Topic", e));
                                 return;
                             }
@@ -179,7 +179,7 @@ public class TaskSyncEventListener {
                 "SpannerConnector-TaskSyncEventListener");
         thread.setUncaughtExceptionHandler((t, ex) -> {
             LOGGER.error("Error in SpannerConnector-TaskSyncEventListener, task {}, ex {}", consumerGroup, ex.getStackTrace());
-            errorHandler.accept(new RuntimeException(ex));
+            reportError(new RuntimeException(ex));
         });
 
         thread.start();
@@ -258,7 +258,14 @@ public class TaskSyncEventListener {
         // Close first: the scaler's error handler throws.
         closeConsumer(consumer);
         LOGGER.info("TaskSyncEventListener, Lost connectivity {}", consumerGroup);
-        errorHandler.accept(new SpannerConnectorException("Lost connectivity to the sync topic"));
+        reportError(new SpannerConnectorException("Lost connectivity to the sync topic"));
+    }
+
+    // After shutdown() this is a normal stop, not a failure. The scaler's handler would also hit the next monitor.
+    private void reportError(RuntimeException e) {
+        if (!stopping) {
+            errorHandler.accept(e);
+        }
     }
 
     @SuppressWarnings("deprecation") // close(CloseOptions) needs kafka-clients 4.1+, and the worker provides the client
