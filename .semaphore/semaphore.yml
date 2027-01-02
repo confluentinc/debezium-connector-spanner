@@ -14,7 +14,7 @@ agent:
 
 auto_cancel:
   running:
-    when: "branch != 'master'"
+    when: "branch != 'master' and branch != 'release-3.6.0.Final-confluent' and branch !~ '^gh-readonly-queue\\/.*$'"
 
 execution_time_limit:
   hours: 1
